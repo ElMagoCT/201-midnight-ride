@@ -34,16 +34,21 @@ public class EliOp extends LinearOpMode {
     private DcMotorEx flyMotorReader;
 
     boolean turretAutoMode = false;
-    boolean lastY = false;
+    boolean flywheelAutoMode = false;
+
+    // To track where the tag was last seen
+    double lastKnownTx = 0;
+
+    boolean lastRB = false;
+    boolean lastLB = false;
     boolean lastUp = false, lastDown = false, lastRight = false, lastLeft = false;
 
     @Override
     public void runOpMode() {
+        Settings.aimOffsetScale = 1.1; // RED Offset
 
-        // --- IMPORTANT: Enable Dashboard Telemetry ---
         telemetry = new MultipleTelemetry(telemetry, FtcDashboard.getInstance().getTelemetry());
 
-        // Controller Setup
         if (Settings.numControllers == 1) {
             driveController = gamepad1;
             mechController = gamepad1;
@@ -52,13 +57,12 @@ public class EliOp extends LinearOpMode {
             mechController = gamepad2;
         }
 
-        // Hardware Init
-        limelight.init(hardwareMap, mechController, 0);
+        limelight.init(hardwareMap, mechController, 0); // Pipeline 0
         turret.init(hardwareMap, mechController);
         flywheel.init(hardwareMap, mechController, limelight);
         intake.init(hardwareMap, mechController);
         rgb.init(hardwareMap, mechController);
-        rgb.setRgb(1);
+        rgb.setRgb(Settings.rgb_default);
 
         try { flyMotorReader = hardwareMap.get(DcMotorEx.class, "flyM"); } catch (Exception e) {}
 
@@ -71,37 +75,27 @@ public class EliOp extends LinearOpMode {
         );
         drive.zeroModules();
 
+        telemetry.addData("ALLIANCE", "RED");
         waitForStart();
         limelight.start();
 
         while (opModeIsActive()) {
 
-            // --- 1. FLYWHEEL CONTROL ---
-            // Manual adjustments via D-Pad (Modifies the Dashboard variable directly)
-            if (mechController.dpad_up && !lastUp) {
-                Settings.fly_targetRPM += 50;
-            }
-            if (mechController.dpad_down && !lastDown) {
-                Settings.fly_targetRPM -= 50;
-            }
-            if (mechController.dpad_right && !lastRight) {
-                Settings.fly_targetRPM = Settings.fly_farPreset;
-            }
-            if (mechController.dpad_left && !lastLeft) {
-                Settings.fly_targetRPM = Settings.fly_closePreset;
+            // --- CONTROLS ---
+
+            // Right Bumper: Toggle Flywheel Formula Mode
+            if (mechController.right_bumper && !lastRB) {
+                flywheelAutoMode = !flywheelAutoMode;
             }
 
-            // Toggle Auto Turret with Y
-            if (mechController.y && !lastY) {
+            // Left Bumper: Toggle Turret Auto Aim
+            if (mechController.left_bumper && !lastLB) {
                 turretAutoMode = !turretAutoMode;
             }
 
-            // Get Distance (Fixes fluctuation if Settings.CAMERA_OFFSET is tuned)
             double distance = limelight.getDistance();
 
-            // --- CALCULATE FORMULA RPM (For Graphing/Testing) ---
-            // We calculate this so you can see it on the graph, but we don't force the motor
-            // to this speed unless you add code to do so. This helps tuning.
+            // Formula Calculation
             double formulaRPM = 0;
             if (distance > 0) {
                 formulaRPM = (Settings.fly_A * Math.pow(distance, 2)) +
@@ -109,27 +103,56 @@ public class EliOp extends LinearOpMode {
                         Settings.fly_C;
             }
 
-            // Update button states
+             if (flywheelAutoMode) {
+                if (distance > 0) Settings.fly_targetRPM = formulaRPM;
+                if (mechController.dpad_up || mechController.dpad_down || mechController.dpad_left || mechController.dpad_right) {
+                    flywheelAutoMode = false;
+                }
+            }
+
+            // D-Pad Overrides
+            if (mechController.dpad_up && !lastUp) {
+                Settings.fly_targetRPM += 50;
+                flywheelAutoMode = false;
+            }
+            if (mechController.dpad_down && !lastDown) {
+                Settings.fly_targetRPM -= 50;
+                flywheelAutoMode = false;
+            }
+            if (mechController.dpad_right && !lastRight) {
+                Settings.fly_targetRPM = Settings.fly_farPreset;
+                flywheelAutoMode = false;
+            }
+            if (mechController.dpad_left && !lastLeft) {
+                Settings.fly_targetRPM = Settings.fly_closePreset;
+                flywheelAutoMode = false;
+            }
+
+            lastRB = mechController.right_bumper;
+            lastLB = mechController.left_bumper;
             lastUp = mechController.dpad_up;
             lastDown = mechController.dpad_down;
             lastRight = mechController.dpad_right;
             lastLeft = mechController.dpad_left;
-            lastY = mechController.y;
 
-            // --- 2. TURRET LOGIC ---
+            // --- TURRET LOGIC ---
             boolean manualTurret = mechController.right_trigger > 0.1 || mechController.left_trigger > 0.1;
 
             if (manualTurret) {
                 turretAutoMode = false;
                 turret.controls();
+                lastKnownTx = 0; // Reset search if user takes control
             }
 
             if (turretAutoMode && !manualTurret) {
                 LLResult llResult = limelight.getResult();
-                if (llResult != null && llResult.isValid()) {
 
+                if (llResult != null && llResult.isValid()) {
+                    // --- TARGET FOUND ---
                     double currentTx = llResult.getTx();
                     double tagYaw = limelight.getYaw();
+
+                    lastKnownTx = currentTx; // Update history
 
                     double targetOffset = tagYaw * Settings.aimOffsetScale;
                     double error = targetOffset - currentTx;
@@ -137,47 +160,46 @@ public class EliOp extends LinearOpMode {
                     if (Math.abs(error) < Settings.tur_tolerance) {
                         turret.autoTrack(0);
                     } else {
-                        // PID Control
                         limelight.turretPID.setPIDF(Settings.tur_kP, Settings.tur_kI, Settings.tur_kD, 0);
                         double rawPid = limelight.turretPID.calculate(currentTx, targetOffset);
-
-                        // Static Feedforward (Power to overcome friction)
                         double feedforward = Math.signum(rawPid) * Settings.tur_static_F;
-
                         double finalPower = Range.clip(rawPid + feedforward, -Settings.tur_maxSpeed, Settings.tur_maxSpeed);
                         turret.autoTrack(finalPower);
                     }
                 } else {
-                    turret.autoTrack(0);
+                    // --- TARGET LOST (SEARCH MODE) ---
+                    // FIXED: Only spin if we have seen it at least once
+                    if (lastKnownTx == 0) {
+                        turret.autoTrack(0); // Stay still, haven't found it yet
+                    }
+                    else if (lastKnownTx > 0) {
+                        turret.autoTrack(-Settings.tur_searchSpeed); // Spin Left (slowly)
+                    }
+                    else {
+                        turret.autoTrack(Settings.tur_searchSpeed);  // Spin Right (slowly)
+                    }
                 }
             } else if (!manualTurret) {
                 turret.autoTrack(0);
             }
 
-            // --- 3. OTHER MECHANISMS ---
-            flywheel.controls(); // Runs the flywheel at Settings.fly_targetRPM
-            intake.control();    // Handles A/X (Manual) and B (Auto Sequence)
+            flywheel.controls();
+            intake.control();
             drive.drive(driveController.left_stick_y, driveController.left_stick_x, driveController.right_stick_x, 1.0);
 
-            // --- 4. TELEMETRY (GRAPHING) ---
+            // Telemetry
             double currentRPM = 0;
             if (flyMotorReader != null) {
                 double tps = flyMotorReader.getVelocity();
                 currentRPM = (tps / Settings.fly_ticksPerRev) * 60.0;
             }
 
-            // Graphing Bounds (Check these in Dashboard to lock Y-axis)
-            telemetry.addData("Limit 6000", 6000);
-            telemetry.addData("Limit 0", 0);
-
-            // Live Data (Raw doubles for graphing)
+            telemetry.addData("ALLIANCE", "RED");
+            telemetry.addData("Turret Mode (LB)", turretAutoMode ? "AUTO" : "MANUAL");
+            telemetry.addData("Flywheel Mode (RB)", flywheelAutoMode ? "AUTO" : "MANUAL");
             telemetry.addData("RPM Actual", currentRPM);
             telemetry.addData("RPM Target", Settings.fly_targetRPM);
-            telemetry.addData("RPM Formula", formulaRPM);
-
-            telemetry.addData("Dist (in)", distance);
-            telemetry.addData("Turret Mode", turretAutoMode ? "AUTO" : "MANUAL");
-
+            telemetry.addData("Last Tx", lastKnownTx);
             telemetry.update();
         }
     }
